@@ -153,6 +153,34 @@ def _pick_hours(hourly: dict, after: datetime, step: int, count: int) -> tuple[H
     return tuple(out)
 
 
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _get(url: str, timeout: float) -> bytes:
+    """GET through whatever proxy the environment names, else straight out.
+
+    A proxy that refuses the connection is simply not running, and a clock
+    whose weather dies with a local VPN client is worse than one that tries
+    the direct route.  Any other failure is the proxy's or the server's
+    answer and is passed on as is.
+    """
+    def request() -> urllib.request.Request:
+        # ProxyHandler rewrites the request in place, so each try gets its own
+        return urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+
+    try:
+        with urllib.request.urlopen(request(), timeout=timeout) as resp:
+            return resp.read()
+    except urllib.error.URLError as exc:
+        scheme = urllib.parse.urlsplit(url).scheme
+        if scheme not in urllib.request.getproxies() or \
+                not isinstance(exc.reason, ConnectionRefusedError):
+            raise
+        log.debug("proxy refused the connection, going direct")
+    with _DIRECT.open(request(), timeout=timeout) as resp:
+        return resp.read()
+
+
 def fetch(loc: Location, step: int = 3, cells: int = 4,
           timeout: float = 12.0) -> Weather:
     """One blocking request.  Raises on anything that isn't a usable answer."""
@@ -166,10 +194,7 @@ def fetch(loc: Location, step: int = 3, cells: int = 4,
         "forecast_days": 2,
         "wind_speed_unit": "ms",
     })
-    req = urllib.request.Request(f"{ENDPOINT}?{query}",
-                                 headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = json.loads(resp.read().decode("utf-8"))
+    raw = json.loads(_get(f"{ENDPOINT}?{query}", timeout).decode("utf-8"))
 
     cur = raw["current"]
     daily = raw.get("daily") or {}
