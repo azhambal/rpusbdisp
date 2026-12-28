@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Iterator
 
 DEFAULT_TOUCH_NAME = "RoboPeakUSBDisplayTS"
+SYS_CLASS = Path("/sys/class")
 
 # struct input_event: struct timeval (two longs), __u16 type, __u16 code, __s32 value.
 # The format must be native ("@"): under "=" Python uses standard sizes where a
@@ -40,11 +41,22 @@ class TouchEvent:
     time: float
 
 
-def find_touch_device(name: str = DEFAULT_TOUCH_NAME) -> str:
-    for entry in sorted(Path("/sys/class/input").glob("event*")):
+def find_touch_device(name: str = DEFAULT_TOUCH_NAME, *, framebuffer: str | None = None) -> str:
+    # The driver registers both nodes under the same USB device. Older
+    # versions used a virtual framebuffer and a single unparented sensor.
+    parent = None
+    if framebuffer:
+        device = SYS_CLASS / "graphics" / Path(framebuffer).name / "device"
+        if (device / "idVendor").is_file():
+            parent = device.resolve()
+    for entry in sorted((SYS_CLASS / "input").glob("event*")):
         try:
-            if (entry / "device" / "name").read_text().strip() == name:
-                return f"/dev/input/{entry.name}"
+            sensor = entry / "device"
+            if (sensor / "name").read_text().strip() != name:
+                continue
+            if parent is not None and (sensor / "device").resolve(strict=True) != parent:
+                continue
+            return f"/dev/input/{entry.name}"
         except OSError:
             continue
     raise TouchNotFound(f"no input device named {name!r} under /sys/class/input")
@@ -53,8 +65,9 @@ def find_touch_device(name: str = DEFAULT_TOUCH_NAME) -> str:
 class TouchReader:
     """Turns the raw event stream into down/move/up events."""
 
-    def __init__(self, name: str = DEFAULT_TOUCH_NAME, path: str | None = None):
-        self.path = path or find_touch_device(name)
+    def __init__(self, name: str = DEFAULT_TOUCH_NAME, path: str | None = None,
+                 *, framebuffer: str | None = None):
+        self.path = path or find_touch_device(name, framebuffer=framebuffer)
         self._fd = os.open(self.path, os.O_RDONLY | os.O_NONBLOCK)
         self._sel = selectors.DefaultSelector()
         self._sel.register(self._fd, selectors.EVENT_READ)

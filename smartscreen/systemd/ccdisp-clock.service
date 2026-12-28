@@ -1,16 +1,16 @@
-# Панель как настольные часы: стрелочные, цифровые с погодой, календарь и небо.
-# install: cp systemd/ccdisp-clock.service ~/.config/systemd/user/
-#          systemctl --user enable --now ccdisp-clock
+# 98-ccdisp-clock.rules provides this alias for the bound USB interface.
 [Unit]
 Description=ccdisp.clock — RoboPeak USB panel as a desk clock
-After=graphical-session.target
+BindsTo=dev-ccdisppanel.device
+After=dev-ccdisppanel.device
+JobTimeoutSec=10s
+# Each start requires a device transition. Allow rapid unplug/replug cycles.
+StartLimitIntervalSec=0
 
 [Service]
-Type=simple
-WorkingDirectory=%h/GitHub/rpusbdisp/smartscreen
+Type=exec
+WorkingDirectory=%h/GitHub/Devices/rpusbdisp/smartscreen
+ExecCondition=/usr/bin/python3 -m ccdisp.ready
 ExecStart=/usr/bin/python3 -m ccdisp.clock
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=default.target
+Restart=no
+TimeoutStopSec=5s

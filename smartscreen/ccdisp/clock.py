@@ -16,6 +16,7 @@ weather reading.
 from __future__ import annotations
 
 import argparse
+import errno
 import logging
 import os
 import selectors
@@ -58,9 +59,13 @@ class ClockApp:
         self.fb = Framebuffer()
         self.pager = Pager(self.fb.size, build_pages(self.fb.size, cfg), HOME)
         self.sel = selectors.DefaultSelector()
+        # A calendar frame can stay valid for a minute. Wake select on SIGTERM
+        # even without a touchscreen, instead of waiting for the next redraw.
+        self._wake_read, self._wake_write = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        self.sel.register(self._wake_read, selectors.EVENT_READ)
         self.touch: TouchReader | None = None
         try:
-            self.touch = TouchReader()
+            self.touch = TouchReader(framebuffer=self.fb.path)
             self.sel.register(self.touch.fileno(), selectors.EVENT_READ)
         except (TouchNotFound, PermissionError, OSError) as exc:
             # a clock without touch is still a clock; it just stays on home
@@ -69,7 +74,9 @@ class ClockApp:
         self._running = True
 
     def stop(self, *_args) -> None:
-        self._running = False
+        if self._running:
+            self._running = False
+            os.write(self._wake_write, b"x")
 
     def run(self) -> None:
         log.info("panel %s, %dx%d", self.fb.info.path, *self.fb.size)
@@ -79,12 +86,20 @@ class ClockApp:
             image = self.pager.frame()
             if image is not None:
                 self.fb.blit_changed(image)
-            timeout = self.pager.timeout()
-            if self.touch is None:
-                time.sleep(timeout)
-                continue
-            for _key, _mask in self.sel.select(timeout):
-                for event in self.touch.read():
+            for key, _mask in self.sel.select(self.pager.timeout()):
+                if key.fd == self._wake_read:
+                    return
+                assert self.touch is not None
+                # evdev can wake us on disconnect before systemd sends SIGTERM.
+                # Drain the generator here so only device reads catch ENODEV.
+                try:
+                    events = list(self.touch.read())
+                except OSError as exc:
+                    if exc.errno != errno.ENODEV:
+                        raise
+                    log.info("touchscreen disconnected")
+                    return
+                for event in events:
                     # the driver reports ABS_X as 0..320, one past the edge
                     x = max(0, min(width - 1, event.x))
                     y = max(0, min(height - 1, event.y))
@@ -92,12 +107,15 @@ class ClockApp:
                     self.pager.touch(event.kind, x, y)
 
     def close(self) -> None:
+        self._running = False
         self.pager.stop()
         try:
             self.fb.fill((0, 0, 0))
         except OSError:
             pass
         self.sel.close()
+        os.close(self._wake_read)
+        os.close(self._wake_write)
         if self.touch is not None:
             self.touch.close()
         self.fb.close()

@@ -10,6 +10,10 @@ dest=/etc/udev/rules.d/99-rpusbdisp-uaccess.rules
 
 id -- "$user" >/dev/null || exit 1
 
+rule="$here/udev/98-ccdisp-clock.rules"
+udevadm verify "$rule"
+install -m 0644 "$rule" /etc/udev/rules.d/98-ccdisp-clock.rules
+
 sed "s/@USER@/$user/g" "$here/udev/99-rpusbdisp-uaccess.rules.in" >"$dest"
 chmod 0644 "$dest"
 
@@ -24,6 +28,8 @@ fi
 
 udevadm control --reload
 udevadm trigger --subsystem-match=graphics --subsystem-match=input
+# Only refresh USB interfaces bound to this driver, including an attached panel.
+udevadm trigger --settle --action=change --subsystem-match=usb --property-match=DRIVER=rp-usbdisp
 
 echo "installed $dest for user $user"
 ls -l /dev/fb1 2>/dev/null || true

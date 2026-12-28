@@ -1,0 +1,13 @@
+# Cover an already connected display when the user session starts.
+# Without a panel the condition skips the entire job, including systemctl.
+[Unit]
+Description=Start the RoboPeak clock if the panel was connected before login
+ConditionPathExistsGlob=/sys/bus/usb/drivers/rp-usbdisp/*:*
+
+[Service]
+Type=oneshot
+ExecCondition=/usr/bin/systemctl --user --quiet is-active dev-ccdisppanel.device
+ExecStart=/usr/bin/systemctl --user --no-block start ccdisp-clock.service
+
+[Install]
+WantedBy=default.target

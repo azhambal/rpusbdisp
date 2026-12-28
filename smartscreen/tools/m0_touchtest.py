@@ -64,7 +64,7 @@ def main() -> int:
     # Stay line-buffered when stdout is a file, so a run watched from another
     # process shows touches as they happen instead of all at once at exit.
     sys.stdout.reconfigure(line_buffering=True)
-    with Framebuffer() as fb, TouchReader() as ts:
+    with Framebuffer() as fb, TouchReader(framebuffer=fb.path) as ts:
         print(f"panel : {fb.info.path} {fb.width}x{fb.height}")
         print(f"touch : {ts.path}")
         print("waiting for touches (Ctrl-C to quit)\n")

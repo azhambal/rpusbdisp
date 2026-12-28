@@ -1,0 +1,13 @@
+# The virtual framebuffer survives a disconnect. Track the USB interface
+# instead, and only announce it after the driver has successfully probed it.
+ACTION=="remove", GOTO="ccdisp_end"
+SUBSYSTEM!="usb", GOTO="ccdisp_end"
+ENV{DEVTYPE}!="usb_interface", GOTO="ccdisp_end"
+ATTRS{idVendor}=="fccf", ATTRS{idProduct}=="a001", GOTO="ccdisp_panel"
+GOTO="ccdisp_end"
+
+LABEL="ccdisp_panel"
+TAG+="systemd", ENV{SYSTEMD_ALIAS}+="/dev/ccdisppanel"
+ENV{SYSTEMD_READY}="0"
+ACTION!="unbind", DRIVER=="rp-usbdisp", ENV{SYSTEMD_READY}="1", ENV{SYSTEMD_USER_WANTS}+="ccdisp-clock.service"
+LABEL="ccdisp_end"

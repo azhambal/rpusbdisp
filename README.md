@@ -75,13 +75,18 @@ sudo apt install dkms python3-pil fonts-dejavu-core
 sudo drivers/linux-driver/dkms-install.sh
 sudo modprobe rp_usbdisplay
 
-# 2. доступ к экрану и тачу без root
+# 2. Правила udev для доступа к экрану, тачу и запуска по USB.
 sudo smartscreen/install-udev.sh
 
-# 3. часы как служба
-cp smartscreen/systemd/ccdisp-clock.service ~/.config/systemd/user/
-systemctl --user enable --now ccdisp-clock
+# 3. Автозапуск часов при подключении USB-панели. Выполнить без sudo.
+./smartscreen/install-clock.sh
 ```
+
+При подключении панели udev запрашивает запуск часов через пользовательский
+systemd. Отключение USB останавливает часы и обновление погоды. Если панель
+уже подключена при входе в сеанс, часы тоже запустятся. При отсутствии
+дисплея фоновых процессов проекта нет.
+При переносе репозитория запустите `./smartscreen/install-clock.sh` ещё раз.
 
 Город определяется по IP один раз и кэшируется. Задать его явно, отключить
 секундную стрелку и прочее — в `~/.config/ccdisp/clock.json`, образец в
@@ -96,7 +101,7 @@ systemctl --user enable --now ccdisp-clock
 
 | | |
 |---|---|
-| [`smartscreen/`](smartscreen/README.md) | Часы: страницы, листалка, погода. Python и Pillow, без других зависимостей |
+| [`smartscreen/`](smartscreen/README.md) | Часы и погода на Python с Pillow. Автозапуск по USB через udev и systemd |
 | [`drivers/linux-driver/`](drivers/linux-driver/README.md) | Драйвер ядра: framebuffer `rpusbdisp-fb` и тач `RoboPeakUSBDisplayTS`. Приведён к API ядер 6.x и 7.x |
 | [`drivers/usermode-sdk/`](drivers/usermode-sdk) | SDK RoboPeak для Windows, macOS и Linux без драйвера ядра |
 | [`drivers/Usb*`](drivers), [`docs/`](docs) | Драйверы Windows 11 (UMDF, Indirect Display, HID-тач) и их документация |
