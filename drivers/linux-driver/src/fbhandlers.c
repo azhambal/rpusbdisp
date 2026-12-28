@@ -24,23 +24,9 @@
 #include <linux/slab.h>
 #include <linux/version.h>
 #include <linux/device.h>
-#include <linux/err.h>
 #include "inc/devconf.h"
 #include "inc/usbhandlers.h"
 
-
-static struct fb_info *default_fb;
-
-/* The framebuffer is created at module init, long before any USB device has
- * been probed, so there is no natural parent device to hang it on.  It still
- * needs one: on registration fbcon asks video_is_primary_device(fb->device)
- * and that helper dereferences the device without checking it for NULL, so a
- * parentless framebuffer oopses the registering task.  At boot that task is a
- * udev worker holding the console lock, and the machine hangs on the splash
- * screen whenever the panel is plugged in.  A virtual root device answers the
- * question safely: it sits on no bus, so the primary-device test says "no".
- */
-static struct device *fb_parent_dev;
 
 struct dirty_rect {
 	int  left;
@@ -61,7 +47,8 @@ struct rpusbdisp_fb_private {
 	u32 pseudo_palette[16];
 	struct dirty_rect dirty_rect;
 	struct mutex      operation_lock;
-	struct rpusbdisp_dev *binded_usbdev;
+	struct rpusbdisp_dev *usbdev;
+	struct fb_deferred_io defio;
 
 	/* lock free area */
 	atomic_t               unsync_flag;
@@ -75,7 +62,7 @@ static const struct fb_fix_screeninfo vfb_fix = {
 	.line_length = RP_DISP_DEFAULT_WIDTH * RP_DISP_DEFAULT_PIXEL_BITS / 8,
 };
 
-static struct fb_var_screeninfo var_info = {
+static const struct fb_var_screeninfo var_info = {
 	.xres = RP_DISP_DEFAULT_WIDTH,
 	.yres = RP_DISP_DEFAULT_HEIGHT,
 	.xres_virtual = RP_DISP_DEFAULT_WIDTH,
@@ -89,8 +76,6 @@ static struct fb_var_screeninfo var_info = {
 	.activate = FB_ACTIVATE_NOW,
 	.vmode = FB_VMODE_NONINTERLACED,
 };
-
-static DEFINE_MUTEX(mutex_devreg);
 
 static inline struct rpusbdisp_fb_private *get_fb_private(struct fb_info *info)
 {
@@ -106,26 +91,20 @@ static void clear_dirty_rect(struct dirty_rect *rect)
 	atomic_set(&rect->dirty_flag, 0);
 }
 
-static void reset_fb_private(struct rpusbdisp_fb_private *pa)
-{
-	mutex_init(&pa->operation_lock);
-	clear_dirty_rect(&pa->dirty_rect);
-	pa->binded_usbdev = NULL;
-	atomic_set(&pa->unsync_flag, 1);
-}
-
 static void display_update(struct fb_info *p, int x, int y, int width, int height, int hint, const void *hint_data)
 {
 	struct rpusbdisp_fb_private *pa = get_fb_private(p);
+	struct rpusbdisp_dev *dev;
 	int clear_dirty = 0;
+	int sent;
 
 	mutex_lock(&pa->operation_lock);
-
-	if (!pa->binded_usbdev)
+	dev = pa->usbdev;
+	if (!dev)
 		goto final;
 	
 	/* 1. update the dirty rect */
-	if (atomic_dec_and_test(&pa->unsync_flag)) {
+	if (atomic_xchg(&pa->unsync_flag, 0)) {
 		/* force the dirty rect to cover the full display area if the display is not synced. */
 		pa->dirty_rect.left = 0;
 		pa->dirty_rect.right = p->var.xres - 1;
@@ -148,38 +127,33 @@ static void display_update(struct fb_info *p, int x, int y, int width, int heigh
 	
 	atomic_set(&pa->dirty_rect.dirty_flag, 1);
 
-	/* 2. try to send it */
-	if (pa->binded_usbdev) {
-		switch (hint) {
-		case DISPLAY_UPDATE_HINT_FILLRECT:
-		{
-			const struct fb_fillrect *fillrt = (const struct fb_fillrect *)hint_data;
-			if (rpusbdisp_usb_try_draw_rect(pa->binded_usbdev, fillrt->dx, fillrt->dy, fillrt->dx + fillrt->width - 1, 
-				fillrt->dy + fillrt->height - 1, fillrt->color, fillrt->rop == ROP_XOR ? RPUSBDISP_OPERATION_XOR : RPUSBDISP_OPERATION_COPY)) {
-				/* data sent, rect the dirty rect */
-				clear_dirty_rect(&pa->dirty_rect);
-			}
-		}
+	switch (hint) {
+	case DISPLAY_UPDATE_HINT_FILLRECT: {
+		const struct fb_fillrect *rect = hint_data;
+
+		sent = rpusbdisp_usb_try_draw_rect(dev, rect->dx, rect->dy,
+				rect->dx + rect->width - 1, rect->dy + rect->height - 1,
+				rect->color, rect->rop == ROP_XOR ?
+				RPUSBDISP_OPERATION_XOR : RPUSBDISP_OPERATION_COPY);
 		break;
-		case DISPLAY_UPDATE_HINT_COPYAREA:
-		{
-			const struct fb_copyarea *copyarea = (const struct fb_copyarea *)hint_data;
-			if (rpusbdisp_usb_try_copy_area(pa->binded_usbdev, copyarea->sx, copyarea->sy, copyarea->dx,  copyarea->dy, 
-				copyarea->width, copyarea->height)) {
-				/* data sent, rect the dirty rect */
-				clear_dirty_rect(&pa->dirty_rect);
-			}
-		}
-		break;
-		default:
-			if (rpusbdisp_usb_try_send_image(pa->binded_usbdev, (const u16 *)p->screen_buffer,
-				 pa->dirty_rect.left, pa->dirty_rect.top, pa->dirty_rect.right, pa->dirty_rect.bottom, p->fix.line_length / (RP_DISP_DEFAULT_PIXEL_BITS / 8),
-				 clear_dirty)) {
-				/* data sent, rect the dirty rect */
-				clear_dirty_rect(&pa->dirty_rect);
-			} 
-		}
 	}
+	case DISPLAY_UPDATE_HINT_COPYAREA: {
+		const struct fb_copyarea *area = hint_data;
+
+		sent = rpusbdisp_usb_try_copy_area(dev, area->sx, area->sy,
+				area->dx, area->dy, area->width, area->height);
+		break;
+	}
+	default:
+		sent = rpusbdisp_usb_try_send_image(dev, (const u16 *)p->screen_buffer,
+				pa->dirty_rect.left, pa->dirty_rect.top,
+				pa->dirty_rect.right, pa->dirty_rect.bottom,
+				p->fix.line_length / (RP_DISP_DEFAULT_PIXEL_BITS / 8),
+				clear_dirty);
+		break;
+	}
+	if (sent)
+		clear_dirty_rect(&pa->dirty_rect);
 final:
 	mutex_unlock(&pa->operation_lock);
 }
@@ -272,10 +246,6 @@ static void display_defio_handler(struct fb_info *info, struct list_head *pageli
 	int top = RP_DISP_DEFAULT_HEIGHT, bottom = -1;
 	int current_val;
 	unsigned long offset;
-	struct rpusbdisp_fb_private *pa = get_fb_private(info);
-
-	if (!pa->binded_usbdev) /* No device bound, ignore */
-		return;
 
 	list_for_each_entry(pageref, pagelist, list) {
 		offset = pageref->offset;
@@ -304,11 +274,24 @@ static void display_defio_handler(struct fb_info *info, struct list_head *pageli
 }
 
 /*
+ * Unregistering the node drops the registration reference. An open file
+ * (including one held by an mmap) may keep this buffer alive much longer.
+ */
+static void display_destroy(struct fb_info *fb)
+{
+	fb_deferred_io_cleanup(fb);
+	fb_dealloc_cmap(&fb->cmap);
+	vfree(fb->screen_buffer);
+	put_device(fb->device);
+	framebuffer_release(fb);
+}
+
+/*
  * fb_mmap must stay fb_deferred_io_mmap: it installs the page-fault handler
  * that feeds display_defio_handler(). Mapping the vmalloc pages directly
  * would silently disable all deferred-io screen updates.
  */
-static struct fb_ops display_fbops = {
+static const struct fb_ops display_fbops = {
 	.owner = THIS_MODULE,
 	.fb_read = fb_sys_read,
 	.fb_write = display_write,
@@ -317,217 +300,119 @@ static struct fb_ops display_fbops = {
 	.fb_imageblit = display_imageblit,
 	.fb_setcolreg = display_setcolreg,
 	.fb_mmap = fb_deferred_io_mmap,
+	.fb_destroy = display_destroy,
 };
 
-
-#if 0
-static struct platform_driver rpusbdisp_fb_driver = {
-	.probe = rpusbdisp_initial_probe,
-	.remove = rpusbdisp_final_remove,
-	.driver = {
-		.owner = THIS_MODULE,
-		.name = "rpusbdisp-fb",
-	},
-};
-#endif
-
-static int on_create_new_fb(struct fb_info **out_fb, struct rpusbdisp_dev *dev)
+int fbhandler_on_new_device(struct rpusbdisp_dev *dev)
 {
-	int ret = -ENOMEM;
-	size_t fbmem_size = 0;
-	void *fbmem = NULL;
+	struct rpusbdisp_fb_private *pa;
 	struct fb_info *fb;
-	struct fb_deferred_io *fbdefio;
-    
-	*out_fb = NULL;
-    
-	fb = framebuffer_alloc(sizeof(struct rpusbdisp_fb_private), fb_parent_dev);
-    
-	if (!fb) {
-		pr_err("Failed to initialize framebuffer device\n");
-		goto failed;
-	}
+	int ret;
+
+	/* fbcon needs a real parent. Keep it alive even if an old mapping
+	 * outlives the USB disconnect and a new panel takes this fb number.
+	 */
+	fb = framebuffer_alloc(sizeof(*pa), rpusbdisp_usb_get_devicehandle(dev));
+	if (!fb)
+		return -ENOMEM;
+	get_device(fb->device);
+
+	pa = get_fb_private(fb);
+	mutex_init(&pa->operation_lock);
+	clear_dirty_rect(&pa->dirty_rect);
+	atomic_set(&pa->unsync_flag, 1);
 
 	fb->fix = vfb_fix;
 	fb->var = var_info;
-
 	fb->fbops = &display_fbops;
-	/* FBINFO_DEFAULT was removed from the kernel in 6.10 and was a no-op (0) before that. */
 	fb->flags = FBINFO_VIRTFB;
-
-	fbmem_size = var_info.yres * vfb_fix.line_length;
-	fbmem = vzalloc(fbmem_size);
-	if (!fbmem) {
-		pr_err("Failed to allocate framebuffer memory\n");
-		goto failed_nofb;
+	fb->pseudo_palette = pa->pseudo_palette;
+	fb->fix.smem_len = fb->var.yres * fb->fix.line_length;
+	fb->screen_buffer = vzalloc(fb->fix.smem_len);
+	if (!fb->screen_buffer) {
+		ret = -ENOMEM;
+		goto release_fb;
 	}
+	fb->fix.smem_start = (unsigned long)fb->screen_buffer;
 
-	fb->screen_buffer = fbmem;
-	fb->fix.smem_start = (unsigned long)fbmem;
-	fb->fix.smem_len = fbmem_size;
-    
-	fb->pseudo_palette = get_fb_private(fb)->pseudo_palette;
-    
-	if (fb_alloc_cmap(&fb->cmap, 256, 0)) {
-		pr_err("Failed to allocate cmap\n");
-		goto failed_nocmap;
-	}
+	ret = fb_alloc_cmap(&fb->cmap, 256, 0);
+	if (ret)
+		goto free_buffer;
 
-	fbdefio = kzalloc(sizeof(struct fb_deferred_io), GFP_KERNEL);
-	if (fbdefio) {
-		/* frame rate is configurable through the fps module parameter */
-		fbdefio->delay = HZ / (fps > 0 ? fps : 16);
-		fbdefio->deferred_io = display_defio_handler;
-	} else {
-		pr_err("Failed to allocate fb_deferred_io structure\n");
-		goto failed_nodefio;
-	}
+	pa->defio.delay = HZ / (fps > 0 ? fps : 16);
+	pa->defio.deferred_io = display_defio_handler;
+	fb->fbdefio = &pa->defio;
+	ret = fb_deferred_io_init(fb);
+	if (ret)
+		goto free_cmap;
 
-	fb->fbdefio = fbdefio;
-	fb_deferred_io_init(fb);
-
-	reset_fb_private(get_fb_private(fb));
-
-	/* register the framebuffer device */
+	/* fbcon takeover can fail after fbdev has already published the
+	 * node. In that case unwind through the normal reference count.
+	 */
+	fb->node = -1;
 	ret = register_framebuffer(fb);
-	if (ret < 0) {
-		pr_err("Failed to register framebuffer device, error %d\n", ret);
-		goto failed_on_reg;
-	}
-
-	*out_fb = fb;
-	return ret;
-
-failed_on_reg:
-	kfree(fbdefio);
-failed_nodefio:
-	fb_dealloc_cmap(&fb->cmap);
-failed_nocmap:
-	vfree(fbmem);
-failed_nofb:
-	framebuffer_release(fb);
-failed:
-	return ret;
-}
-
-static void on_release_fb(struct fb_info *fb)
-{
-	if (!fb)
-		return;
-
-	/* the fb must be gone from userspace before the defio state is torn down */
-	unregister_framebuffer(fb);
-	fb_deferred_io_cleanup(fb);
-
-	kfree(fb->fbdefio);
-	fb_dealloc_cmap(&fb->cmap);
-	vfree(fb->screen_buffer);
-	framebuffer_release(fb);
-}
-
-int __init_or_module register_fb_handlers(void)
-{
-	int ret;
-
-	fb_parent_dev = root_device_register("rpusbdisp");
-	if (IS_ERR(fb_parent_dev)) {
-		ret = PTR_ERR(fb_parent_dev);
-		fb_parent_dev = NULL;
-		pr_err("Failed to register the framebuffer parent device, error %d\n", ret);
+	if (ret) {
+		if (fb->node >= 0)
+			unregister_framebuffer(fb);
+		else
+			display_destroy(fb);
 		return ret;
 	}
 
-	ret = on_create_new_fb(&default_fb, NULL);
-	if (ret < 0) {
-		root_device_unregister(fb_parent_dev);
-		fb_parent_dev = NULL;
-	}
+	/* fbcon can draw during registration. Allow USB submissions only
+	 * once both sides are ready for transfer completion callbacks.
+	 */
+	mutex_lock(&pa->operation_lock);
+	rpusbdisp_usb_set_fbhandle(dev, fb);
+	pa->usbdev = dev;
+	mutex_unlock(&pa->operation_lock);
+	return 0;
 
+free_cmap:
+	fb_dealloc_cmap(&fb->cmap);
+free_buffer:
+	vfree(fb->screen_buffer);
+release_fb:
+	put_device(fb->device);
+	framebuffer_release(fb);
 	return ret;
 }
 
-void unregister_fb_handlers(void)
+/* Wait for the last submitter. Old mappings can still dirty memory, but
+ * display_update() will no longer send anything to this USB device.
+ */
+void fbhandler_stop_updates(struct rpusbdisp_dev *dev)
 {
-	on_release_fb(default_fb);
+	struct fb_info *fb = rpusbdisp_usb_get_fbhandle(dev);
+	struct rpusbdisp_fb_private *pa = get_fb_private(fb);
 
-	if (fb_parent_dev) {
-		root_device_unregister(fb_parent_dev);
-		fb_parent_dev = NULL;
-	}
+	mutex_lock(&pa->operation_lock);
+	pa->usbdev = NULL;
+	mutex_unlock(&pa->operation_lock);
+}
+
+/* Only after all URBs and their completion work have stopped. */
+void fbhandler_on_remove_device(struct rpusbdisp_dev *dev)
+{
+	struct fb_info *fb = rpusbdisp_usb_get_fbhandle(dev);
+
+	rpusbdisp_usb_set_fbhandle(dev, NULL);
+	unregister_framebuffer(fb);
 }
 
 void fbhandler_on_all_transfer_done(struct rpusbdisp_dev *dev)
 {
-	/* we have a chance to flush pending modifications to the display */
-	struct fb_info *fb = (struct fb_info *)rpusbdisp_usb_get_fbhandle(dev);
-	struct rpusbdisp_fb_private *fb_pri;
-    
-	if (!fb)
-		return;
+	struct fb_info *fb = rpusbdisp_usb_get_fbhandle(dev);
+	struct rpusbdisp_fb_private *pa = get_fb_private(fb);
 
-	fb_pri = get_fb_private(fb);
-    
-	if (atomic_read(&fb_pri->dirty_rect.dirty_flag) || atomic_read(&fb_pri->unsync_flag) == 1)
-		display_update(fb, 0, 0, RP_DISP_DEFAULT_WIDTH, RP_DISP_DEFAULT_HEIGHT, DISPLAY_UPDATE_HINT_NONE, NULL);
+	if (atomic_read(&pa->dirty_rect.dirty_flag) || atomic_read(&pa->unsync_flag) == 1)
+		display_update(fb, 0, 0, fb->var.xres, fb->var.yres,
+			       DISPLAY_UPDATE_HINT_NONE, NULL);
 }
 
-int fbhandler_on_new_device(struct rpusbdisp_dev *dev)
+void fbhandler_set_unsync_flag(struct rpusbdisp_dev *dev)
 {
-	int ans = -1;
-	struct rpusbdisp_fb_private *fb_pri;
-    
-	mutex_lock(&mutex_devreg);
+	struct fb_info *fb = rpusbdisp_usb_get_fbhandle(dev);
 
-	/* check whether the default fb has been binded */
-	fb_pri = get_fb_private(default_fb);
-	if (!fb_pri->binded_usbdev) {
-		mutex_lock(&fb_pri->operation_lock);
-
-		/* bind to the default framebuffer ( the only one) */
-		fb_pri->binded_usbdev = dev;
-		rpusbdisp_usb_set_fbhandle(dev, default_fb);
-
-		ans = 0; 
-		mutex_unlock(&fb_pri->operation_lock);
-	}
-
-	mutex_unlock(&mutex_devreg);
-	return ans;
-}
-
-void fbhandler_on_remove_device(struct rpusbdisp_dev *dev) 
-{
-	struct fb_info *fb = (struct fb_info *)rpusbdisp_usb_get_fbhandle(dev);
-
-	/* Acquire the mutex for safe device removal */
-	mutex_lock(&mutex_devreg);
-
-	if (fb) {
-		struct rpusbdisp_fb_private *fb_pri = get_fb_private(default_fb);
-
-		/* Acquire the operation lock */
-		mutex_lock(&fb_pri->operation_lock);
-
-		/* Unbind the device */
-		fb_pri->binded_usbdev = NULL;
-		rpusbdisp_usb_set_fbhandle(dev, NULL);
-
-		mutex_unlock(&fb_pri->operation_lock);
-
-		/* Unregister the framebuffer if it is not the default one */
-		if (fb != default_fb)
-			on_release_fb(fb);
-	}
-	mutex_unlock(&mutex_devreg);
-}
-
-void fbhandler_set_unsync_flag(struct rpusbdisp_dev *dev) 
-{
-	struct fb_info *fb = (struct fb_info *)rpusbdisp_usb_get_fbhandle(dev);
-
-	if (fb) {
-		struct rpusbdisp_fb_private *fb_pri = get_fb_private(default_fb);
-
-		atomic_set(&fb_pri->unsync_flag, 1);
-	}
+	atomic_set(&get_fb_private(fb)->unsync_flag, 1);
 }

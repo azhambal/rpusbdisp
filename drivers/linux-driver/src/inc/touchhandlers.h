@@ -15,17 +15,12 @@
 #ifndef _RPUSBDISP_TOUCH_HANDLERS_H
 #define _RPUSBDISP_TOUCH_HANDLERS_H
 
-// Forward declarations
-struct rpusbdisp_dev;
+#include <linux/types.h>
+
+struct usb_device;
 struct input_dev;
 
-int register_touch_handler(void);
-void unregister_touch_handler(void);
-
-
-int touchhandler_on_new_device(struct rpusbdisp_dev * dev);
-void touchhandler_on_remove_device(struct rpusbdisp_dev * dev);
-
-void touchhandler_send_ts_event(struct rpusbdisp_dev * dev, int x, int y, int touch);
+int touchhandler_register(struct usb_device *udev, struct input_dev **touch);
+void touchhandler_send_ts_event(struct input_dev *touch, int x, int y, bool pressed);
 
 #endif

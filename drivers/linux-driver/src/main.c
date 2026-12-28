@@ -11,8 +11,6 @@
 
 #include "inc/common.h"
 #include "inc/usbhandlers.h"
-#include "inc/fbhandlers.h"
-#include "inc/touchhandlers.h"
 
 #if 0
 // File operations for the USB LCD device
@@ -40,62 +38,25 @@ module_param(fps, int, 0444);
 MODULE_PARM_DESC(fps, "Specify the frame rate used to refresh the display (override kernel config)");
 
 
-// Module initialization function
 static int __init usb_disp_init(void)
 {
-    int result;
-
-    // Check if the frame rate is specified via modprobe
-    if (fps == 0) {
-        // If not, use the value defined in the kernel configuration
+	if (!fps) {
 #ifdef CONFIG_RPUSBDISP_FPS
-        fps = CONFIG_RPUSBDISP_FPS;
+		fps = CONFIG_RPUSBDISP_FPS;
 #else
-        // Default frame rate in case the Kconfig is not integrated
-        fps = 16;
+		fps = 16;
 #endif
-    }
+	}
 
-    // Register the touch, framebuffer, and USB handlers
-    do {
-        // Register touch handler
-        result = register_touch_handler();
-        if (result) {
-            err("Touch handler registration failed. Error number %d", result);
-            break;
-        } 
-
-        // Register framebuffer handlers
-        result = register_fb_handlers();
-        if (result) {
-            err("Framebuffer handler registration failed. Error number %d", result);
-            break;
-        }
-
-        // Register USB handlers
-        result = register_usb_handlers();
-        if (result) {
-            err("USB handler registration failed. Error number %d", result);
-            break;
-        }
-
-    } while (0);
-
-    return result;
+	/* Each USB probe owns its framebuffer and touchscreen. */
+	return register_usb_handlers();
 }
 
-
-// Module cleanup function
 static void __exit usb_disp_exit(void)
 {
-    // Unregister USB, framebuffer, and touch handlers
-    unregister_usb_handlers();
-    unregister_fb_handlers();
-    unregister_touch_handler();
+	unregister_usb_handlers();
 }
 
-
-// Register the module's initialization and cleanup functions
 module_init(usb_disp_init);
 module_exit(usb_disp_exit);
 

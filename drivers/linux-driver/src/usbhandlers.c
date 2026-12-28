@@ -78,7 +78,8 @@ struct rpusbdisp_disp_ticket_pool {
 	size_t         disp_urb_count;
 	size_t         packet_size_factor;
 	int            availiable_count;
-	wait_queue_head_t  wait_queue;
+	/* Unlike the free list, this includes transfers still in flight. */
+	struct rpusbdisp_disp_ticket *tickets[RPUSBDISP_MAX_TRANSFER_TICKETS_COUNT];
 	struct delayed_work    completion_work;
 };  
 
@@ -95,7 +96,6 @@ struct rpusbdisp_dev {
     
 	/* status package related */
 	u8         status_in_buffer[RPUSBDISP_STATUS_BUFFER_SIZE]; /* data buffer for the status IN endpoint */
-	size_t         status_in_buffer_recvsize;
     
 	u8         status_in_ep_addr;
 	wait_queue_head_t  status_wait_queue;
@@ -112,8 +112,8 @@ struct rpusbdisp_dev {
 
 	struct rpusbdisp_disp_ticket_pool disp_tickets_pool;
 
-	void          *fb_handle;
-	void          *touch_handle;
+	struct fb_info *fb_handle;
+	struct input_dev *touch;
 
 	u16            device_fwver;
 };
@@ -132,26 +132,15 @@ struct device *rpusbdisp_usb_get_devicehandle(struct rpusbdisp_dev *dev)
 	return &dev->udev->dev;
 }
 
-void rpusbdisp_usb_set_fbhandle(struct rpusbdisp_dev *dev, void *fbhandle)
+void rpusbdisp_usb_set_fbhandle(struct rpusbdisp_dev *dev, struct fb_info *fbhandle)
 {
 	dev->fb_handle = fbhandle;
 }
  
-void *rpusbdisp_usb_get_fbhandle(struct rpusbdisp_dev *dev)
+struct fb_info *rpusbdisp_usb_get_fbhandle(struct rpusbdisp_dev *dev)
 {
 	return dev->fb_handle;
 }
-
-void rpusbdisp_usb_set_touchhandle(struct rpusbdisp_dev *dev, void *touch_handle)
-{
-	dev->touch_handle = touch_handle;
-}
-
-void *rpusbdisp_usb_get_touchhandle(struct rpusbdisp_dev *dev)
-{
-	return dev->touch_handle;
-}
-
 
 static void status_start_querying(struct rpusbdisp_dev *dev);
 
@@ -176,21 +165,22 @@ static void del_usbdev_from_list(struct rpusbdisp_dev *dev)
 }
 
 
-static void on_parse_status_packet(struct rpusbdisp_dev *dev)
+static void on_parse_status_packet(struct rpusbdisp_dev *dev, unsigned int length)
 {
-	rpusbdisp_status_packet_header_t *header = (rpusbdisp_status_packet_header_t *)dev->status_in_buffer;
+	const rpusbdisp_status_normal_packet_t *packet = (const void *)dev->status_in_buffer;
 
-	if (header->packet_type == RPUSBDISP_STATUS_TYPE_NORMAL) {
-		/* only supports the normal status packet currently */
-		rpusbdisp_status_normal_packet_t *normalpacket = (rpusbdisp_status_normal_packet_t *)header;
-        
-		if (normalpacket->display_status & RPUSBDISP_DISPLAY_STATUS_DIRTY_FLAG) {
-			fbhandler_set_unsync_flag(dev);
-			schedule_delayed_work(&dev->disp_tickets_pool.completion_work, 0);
-		}
-    
-		touchhandler_send_ts_event(dev, le32_to_cpu(normalpacket->touch_x), le32_to_cpu(normalpacket->touch_y),  normalpacket->touch_status == RPUSBDISP_TOUCH_STATUS_PRESSED ? 1 : 0);
+	if (length < sizeof(*packet) ||
+	    packet->header.packet_type != RPUSBDISP_STATUS_TYPE_NORMAL)
+		return;
+
+	if (packet->display_status & RPUSBDISP_DISPLAY_STATUS_DIRTY_FLAG) {
+		fbhandler_set_unsync_flag(dev);
+		schedule_delayed_work(&dev->disp_tickets_pool.completion_work, 0);
 	}
+
+	touchhandler_send_ts_event(dev->touch, le32_to_cpu(packet->touch_x),
+				   le32_to_cpu(packet->touch_y),
+				   packet->touch_status == RPUSBDISP_TOUCH_STATUS_PRESSED);
 }
 
 static void on_display_transfer_finished_delaywork(struct work_struct *work)
@@ -198,7 +188,7 @@ static void on_display_transfer_finished_delaywork(struct work_struct *work)
 	struct rpusbdisp_dev *dev = container_of(work, struct rpusbdisp_dev,
 					      disp_tickets_pool.completion_work.work);
    
-	if (!dev->is_alive)
+	if (!READ_ONCE(dev->is_alive))
 		return;
 	fbhandler_on_all_transfer_done(dev);
 }
@@ -207,41 +197,44 @@ static void on_display_transfer_finished(struct urb *urb)
 {
 	struct rpusbdisp_disp_ticket *ticket = (struct rpusbdisp_disp_ticket *)urb->context;
 	struct rpusbdisp_dev *dev = ticket->binded_dev;
-	int all_finished = 0;
+	int all_finished;
+	int status = urb->status;
 
-	/* sync/async unlink faults aren't errors */
-	if (urb->status) {
-		if (dev->is_alive) {
-			/* set unsync flag */
-			fbhandler_set_unsync_flag(dev);
-		}
-		dev_err(&dev->interface->dev, "transmission failed for urb %p, error code %x\n", urb, urb->status);
-	} 
+	/* USB core may cancel transfers before it calls disconnect(). */
+	if (status && status != -ENOENT && status != -ECONNRESET &&
+	    status != -ESHUTDOWN && READ_ONCE(dev->is_alive)) {
+		fbhandler_set_unsync_flag(dev);
+		dev_err(&dev->interface->dev, "transmission failed for urb %p, error %d\n",
+			urb, status);
+	}
 
 	urb->transfer_buffer_length = dev->disp_tickets_pool.packet_size_factor * dev->disp_out_ep_max_size; /* reset buffer size */
 
 	/* insert to the available queue */
 	all_finished = return_disp_tickets(dev, ticket);
 
-	if (all_finished && !urb->status)
+	if (all_finished && !status && READ_ONCE(dev->is_alive))
 		schedule_delayed_work(&dev->disp_tickets_pool.completion_work, 0);
+}
+
+/* USB core may start disabling endpoints before calling disconnect(). */
+static bool status_active(struct rpusbdisp_dev *dev)
+{
+	return READ_ONCE(dev->is_alive) &&
+	       READ_ONCE(dev->interface->condition) != USB_INTERFACE_UNBINDING;
 }
 
 static void on_status_query_finished(struct urb *urb)
 {
 	struct rpusbdisp_dev *dev = urb->context;
 
-	if (!dev->is_alive)
+	if (!status_active(dev))
 		return;
 
 	/* check the status... */
 	switch (urb->status) {
 	case 0:
-		/* succeed */
-		/* store the actual transfer size */
-		dev->status_in_buffer_recvsize = urb->actual_length;
-
-		on_parse_status_packet(dev);
+		on_parse_status_packet(dev, urb->actual_length);
 		/* notify the waiters.. */
 		wake_up(&dev->status_wait_queue);
 		/* a good transfer clears the accumulated error budget */
@@ -273,7 +266,7 @@ static void on_status_halt_work(struct work_struct *work)
 {
 	struct rpusbdisp_dev *dev = container_of(work, struct rpusbdisp_dev, status_halt_work);
 
-	if (!dev->is_alive)
+	if (!status_active(dev))
 		return;
 
 	usb_clear_halt(dev->udev, usb_rcvintpipe(dev->udev, dev->status_in_ep_addr));
@@ -286,10 +279,8 @@ static void status_start_querying(struct rpusbdisp_dev *dev)
 	int status;
 	struct usb_host_endpoint *ep;
 	
-	if (!dev->is_alive) {
-		/* the device is dead, abort */
+	if (!status_active(dev))
 		return;
-	}
 
 	if (dev->urb_status_fail_count >= RPUSBDISP_STATUS_QUERY_RETRY_COUNT) {
 		/* max retry count has reached, return */
@@ -310,7 +301,7 @@ static void status_start_querying(struct rpusbdisp_dev *dev)
     
 	/*submit it*/
 	status = usb_submit_urb(dev->urb_status_query, GFP_ATOMIC);
-	if (status) {
+	if (status && status_active(dev)) {
 		if (status == -EPIPE)
 			/* usb_clear_halt() sleeps; this may run in atomic context */
 			schedule_work(&dev->status_halt_work);
@@ -328,7 +319,7 @@ static int sell_disp_tickets(struct rpusbdisp_dev *dev, struct rpusbdisp_disp_ti
 	struct list_head *node;
 
 	/* do not sell tickets when the device has been closed */
-	if (!dev->is_alive)
+	if (!READ_ONCE(dev->is_alive))
 		return 0;
 	if (required_count == 0) {
 		pr_warn("required for zero ?!\n");
@@ -373,7 +364,6 @@ static int return_disp_tickets(struct rpusbdisp_dev *dev,  struct  rpusbdisp_dis
 	
 	spin_unlock_irqrestore(&dev->disp_tickets_pool.oplock, irq_flags);
 
-	wake_up(&dev->disp_tickets_pool.wait_queue);
 	return all_finished;
 }
 
@@ -563,7 +553,8 @@ static int bitblt_encoder_flush(struct bitblt_encoding_context_t *ctx, struct rp
 		if (usb_submit_urb(ctx->ticket->transfer_urb, GFP_KERNEL)) {
 			/* submit failure, */
 			on_display_transfer_finished(ctx->ticket->transfer_urb);
-			return 0; /*abort*/
+			bitblt_encoder_cleanup(ctx, dev);
+			return 0;
 		}
 	}
 
@@ -786,37 +777,24 @@ int rpusbdisp_usb_try_send_image(struct rpusbdisp_dev *dev, const u16 *framebuff
 
 static void on_release_disp_tickets_pool(struct rpusbdisp_dev *dev)
 {
-	unsigned long irq_flags;
-	struct rpusbdisp_disp_ticket *ticket;
-	struct list_head *node;
-	int tickets_count = dev->disp_tickets_pool.disp_urb_count;
-	DEFINE_WAIT(wait);
-    
-	dev_info(&dev->interface->dev, "waiting for all tickets to be finished...\n");
+	struct rpusbdisp_disp_ticket_pool *pool = &dev->disp_tickets_pool;
+	size_t i;
 
-	while (tickets_count) {
-		spin_lock_irqsave(&dev->disp_tickets_pool.oplock, irq_flags);
-		if (dev->disp_tickets_pool.availiable_count) {
-			--dev->disp_tickets_pool.availiable_count;
-		} else {
-			spin_unlock_irqrestore(&dev->disp_tickets_pool.oplock, irq_flags);
-			prepare_to_wait(&dev->disp_tickets_pool.wait_queue, &wait, TASK_UNINTERRUPTIBLE);
-			schedule_timeout(2 * HZ);
-			finish_wait(&dev->disp_tickets_pool.wait_queue, &wait);
-			continue;
-		}
-		node = dev->disp_tickets_pool.list.next;
-		list_del_init(node);
-		spin_unlock_irqrestore(&dev->disp_tickets_pool.oplock, irq_flags);
+	/* Stop every callback before freeing any ticket: a completion can
+	 * still append to the free list and queue work after returning it.
+	 */
+	for (i = 0; i < pool->disp_urb_count; i++)
+		usb_kill_urb(pool->tickets[i]->transfer_urb);
+	cancel_delayed_work_sync(&pool->completion_work);
 
-		ticket = list_entry(node, struct rpusbdisp_disp_ticket, ticket_list_node);
-      
-		usb_free_coherent(ticket->transfer_urb->dev, RPUSBDISP_MAX_TRANSFER_SIZE,
-				  ticket->transfer_urb->transfer_buffer, ticket->transfer_urb->transfer_dma);
+	for (i = 0; i < pool->disp_urb_count; i++) {
+		struct rpusbdisp_disp_ticket *ticket = pool->tickets[i];
+		struct urb *urb = ticket->transfer_urb;
 
-		usb_free_urb(ticket->transfer_urb);
+		usb_free_coherent(dev->udev, RPUSBDISP_MAX_TRANSFER_SIZE,
+				  urb->transfer_buffer, urb->transfer_dma);
+		usb_free_urb(urb);
 		kfree(ticket);
-		--tickets_count;
 	}
 }
 
@@ -864,12 +842,11 @@ static int on_alloc_disp_tickets_pool(struct rpusbdisp_dev *dev)
 		newborn->binded_dev = dev;
 		dev_info(&dev->interface->dev, "allocated ticket %p with urb %p\n", newborn, newborn->transfer_urb);
 		list_add_tail(&newborn->ticket_list_node, &dev->disp_tickets_pool.list);
-		++actual_allocated;
+		dev->disp_tickets_pool.tickets[actual_allocated++] = newborn;
 	}
 
 	INIT_DELAYED_WORK(&dev->disp_tickets_pool.completion_work, on_display_transfer_finished_delaywork);
 
-	init_waitqueue_head(&dev->disp_tickets_pool.wait_queue);
 	dev->disp_tickets_pool.disp_urb_count = actual_allocated;
 	dev->disp_tickets_pool.availiable_count = actual_allocated;
 	dev->disp_tickets_pool.packet_size_factor = packet_size_factor;
@@ -880,28 +857,32 @@ static int on_alloc_disp_tickets_pool(struct rpusbdisp_dev *dev)
 
 static int on_new_usb_device(struct rpusbdisp_dev *dev)
 {
-	/* the rp-usb-display device has been verified */
+	int ret;
+
 	mutex_init(&dev->op_locker);
 	init_waitqueue_head(&dev->status_wait_queue);
 	INIT_WORK(&dev->status_halt_work, on_status_halt_work);
 
-
 	dev->urb_status_query = usb_alloc_urb(0, GFP_KERNEL);
-	if (!dev->urb_status_query) {
-		dev_err(&dev->interface->dev, "Cannot allocate status query URB\n");
-		goto status_urb_alloc_fail;
-	}
+	if (!dev->urb_status_query)
+		return -ENOMEM;
 
-	if (on_alloc_disp_tickets_pool(dev) < 0) {
-		/* Error already logged in on_alloc_disp_tickets_pool if partial allocation occurred */
-		dev_err(&dev->interface->dev, "Cannot allocate display tickets pool\n");
-		goto disp_tickets_alloc_fail;
-	}
-   
+	ret = on_alloc_disp_tickets_pool(dev);
+	if (ret)
+		goto free_status;
+
+	dev->device_fwver = le16_to_cpu(dev->udev->descriptor.bcdDevice);
+	ret = touchhandler_register(dev->udev, &dev->touch);
+	if (ret)
+		goto free_tickets;
+
+	ret = fbhandler_on_new_device(dev);
+	if (ret)
+		goto remove_touch;
+
 	add_usbdev_to_list(dev);
 	dev->dev_id = rpusbdisp_usb_get_device_count();
-	dev->is_alive = 1;
-	dev->device_fwver = le16_to_cpu(dev->udev->descriptor.bcdDevice);
+	WRITE_ONCE(dev->is_alive, 1);
 
 	dev_info(&dev->interface->dev, "RP USB Display found (#%d), Firmware Version: %d.%02d, S/N: %s\n", 
 				dev->dev_id, 
@@ -909,45 +890,36 @@ static int on_new_usb_device(struct rpusbdisp_dev *dev)
 				(dev->device_fwver & 0xFF),
 				dev->udev->serial ? dev->udev->serial : "(unknown)");
 
-	/* start status querying... */
+	/* Both devices must be registered before the first status callback. */
 	status_start_querying(dev);
-
-	fbhandler_on_new_device(dev);
-	touchhandler_on_new_device(dev);
-
-	/* force all the image to be flush */
 	fbhandler_set_unsync_flag(dev);
 	schedule_delayed_work(&dev->disp_tickets_pool.completion_work, 0);
 	return 0;
 
-disp_tickets_alloc_fail:
+remove_touch:
+	input_unregister_device(dev->touch);
+free_tickets:
+	on_release_disp_tickets_pool(dev);
+free_status:
 	usb_free_urb(dev->urb_status_query);
-status_urb_alloc_fail:
-	return -ENOMEM;
+	return ret;
 }
-
 
 static void on_del_usb_device(struct rpusbdisp_dev *dev)
 {
-	mutex_lock(&dev->op_locker);
-	dev->is_alive = 0;
-	mutex_unlock(&dev->op_locker);
-    
-	touchhandler_on_remove_device(dev);
-	fbhandler_on_remove_device(dev);
+	WRITE_ONCE(dev->is_alive, 0);
+	fbhandler_stop_updates(dev);
 
-	/* kill all pending urbs */
+	/* Stop status events before unregistering the touchscreen. */
 	usb_kill_urb(dev->urb_status_query);
-	cancel_delayed_work_sync(&dev->disp_tickets_pool.completion_work);
 	cancel_work_sync(&dev->status_halt_work);
-    
-	del_usbdev_from_list(dev);
-    
 	on_release_disp_tickets_pool(dev);
-   
+
+	fbhandler_on_remove_device(dev);
+	input_unregister_device(dev->touch);
+	del_usbdev_from_list(dev);
 	usb_free_urb(dev->urb_status_query);
-	dev->urb_status_query = NULL;
-     
+
 	dev_info(&dev->interface->dev, "RP USB Display (#%d) now disconnected\n", dev->dev_id);
 }
 
@@ -963,7 +935,6 @@ static int rpusbdisp_probe(struct usb_interface *interface, const struct usb_dev
 	struct rpusbdisp_dev *dev = NULL;
 	struct usb_host_interface *iface_desc;
 	struct usb_endpoint_descriptor *endpoint;
-	size_t buffer_size;
 	int i;
 	int retval = -ENOMEM;
 
@@ -988,7 +959,6 @@ static int rpusbdisp_probe(struct usb_interface *interface, const struct usb_dev
 		if (!dev->status_in_ep_addr &&
 		    usb_endpoint_is_int_in(endpoint)) {
 			/* the status input endpoint has been found */
-			buffer_size = le16_to_cpu(endpoint->wMaxPacketSize);
 			dev->status_in_ep_addr = endpoint->bEndpointAddress;
 		}
 
@@ -1009,20 +979,11 @@ static int rpusbdisp_probe(struct usb_interface *interface, const struct usb_dev
 	/* save our data pointer in this interface device */
 	usb_set_intfdata(interface, dev);
 
-	/* add the device to the list */
-	if (on_new_usb_device(dev)) {
-		dev_err(&interface->dev, "Failed to set up new USB device structure during probe\n");
-		/* on_new_usb_device has its own internal cleanup for most things it allocates.
-		 * If it returns an error, it means something went wrong there.
-		 * We have already set intfdata, so we need to clear it.
-		 * We have already got udev, so we need to put it.
-		 */
-		retval = -ENODEV; /* Consider using the actual error from on_new_usb_device if available and appropriate */
-		goto error_clear_intfdata; 
+	retval = on_new_usb_device(dev);
+	if (retval) {
+		dev_err(&interface->dev, "Failed to set up USB display: %d\n", retval);
+		goto error_clear_intfdata;
 	}
- 
-	/* Character device registration (usb_register_dev) was removed. */
-	/* Device nodes will be created by framebuffer and input subsystems later. */
 
 	return 0;
 
@@ -1062,7 +1023,7 @@ static int rpusbdisp_suspend(struct usb_interface *intf, pm_message_t message)
 
 	/* Stop new URB submissions and processing */
 	mutex_lock(&dev->op_locker);
-	dev->is_alive = 0; /* This flag is checked in URB completion handlers and submission paths */
+	WRITE_ONCE(dev->is_alive, 0);
 	mutex_unlock(&dev->op_locker);
 
 	/* Kill the status URB to stop status queries */
@@ -1093,7 +1054,7 @@ static int rpusbdisp_resume(struct usb_interface *intf)
 	dev_info(&intf->dev, "Resuming device...\n");
 
 	mutex_lock(&dev->op_locker);
-	dev->is_alive = 1;
+	WRITE_ONCE(dev->is_alive, 1);
 	dev->urb_status_fail_count = 0; /* Reset error count for status URB */
 	mutex_unlock(&dev->op_locker);
 
